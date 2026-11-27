@@ -1,166 +1,166 @@
 use clap::Parser;
-use std::fmt::Write as _; // write! sobre String; el alias evita chocar con io::Write
+use std::fmt::Write as _; // write! on String; the alias avoids clashing with io::Write
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
 
-const BYTES_POR_LINEA: usize = 16;
+const DEFAULT_COLUMNS: usize = 16;
 
 #[derive(Parser, Debug)]
-#[command(version, about = "Muestra un archivo en hexadecimal y ASCII")]
+#[command(version, about = "Dump a file in hexadecimal and ASCII")]
 struct Args {
-    /// Bytes (columnas) por línea
-    #[arg(short = 'c', long, default_value_t = BYTES_POR_LINEA)]
-    columnas: usize,
+    /// Bytes (columns) per line
+    #[arg(short = 'c', long, default_value_t = DEFAULT_COLUMNS)]
+    columns: usize,
 
-    /// Imprime como máximo este número de bytes
+    /// Print at most this many bytes
     #[arg(short = 'n', long)]
-    limite: Option<u64>,
+    limit: Option<u64>,
 
-    /// Archivos a mostrar ('-' para stdin; sin archivos, lee stdin)
-    #[arg(value_name = "ARCHIVO")]
-    rutas: Vec<String>,
+    /// Files to dump ('-' for stdin; omit to read stdin)
+    #[arg(value_name = "FILE")]
+    paths: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
-struct Opciones {
-    columnas: usize,
-    limite: Option<u64>,
+struct Options {
+    columns: usize,
+    limit: Option<u64>,
 }
 
-/// Convierte un bloque de bytes en una línea completa del hexdump.
-/// El ancho y el hueco central se calculan a partir de las columnas.
-fn formatear_linea(offset: usize, chunk: &[u8], columnas: usize) -> String {
-    let con_hueco = columnas.is_multiple_of(2);
-    let ancho_hex = columnas
+/// Format a block of bytes as one complete hexdump line.
+/// The width and the middle gap are computed from the column count.
+fn format_line(offset: usize, chunk: &[u8], columns: usize) -> String {
+    let has_gap = columns.is_multiple_of(2);
+    let hex_width = columns
         .saturating_mul(3)
-        .saturating_add(usize::from(con_hueco));
-    let mitad = columnas / 2;
+        .saturating_add(usize::from(has_gap));
+    let middle = columns / 2;
 
-    let mut hex = String::with_capacity(ancho_hex);
-    for (j, &b) in chunk.iter().enumerate() {
-        if con_hueco && j == mitad {
+    let mut hex = String::with_capacity(hex_width);
+    for (index, &byte) in chunk.iter().enumerate() {
+        if has_gap && index == middle {
             hex.push(' ');
         }
-        write!(hex, "{b:02x} ").expect("escribir en un String no falla");
+        write!(hex, "{byte:02x} ").expect("writing to a String cannot fail");
     }
 
     let ascii: String = chunk
         .iter()
-        .map(|&b| {
-            if (0x20..=0x7e).contains(&b) {
-                b as char
+        .map(|&byte| {
+            if (0x20..=0x7e).contains(&byte) {
+                byte as char
             } else {
                 '.'
             }
         })
         .collect();
 
-    format!("{offset:08x}  {hex:<ancho_hex$} |{ascii}|")
+    format!("{offset:08x}  {hex:<hex_width$} |{ascii}|")
 }
 
-/// Llena `buffer` hasta completarlo o hasta llegar al final de la entrada.
-/// Devuelve (bytes_leidos, llegó_al_final).
-fn leer_bloque<R: Read>(entrada: &mut R, buffer: &mut [u8]) -> io::Result<(usize, bool)> {
-    let mut llenos = 0;
-    while llenos < buffer.len() {
-        match entrada.read(&mut buffer[llenos..]) {
-            Ok(0) => return Ok((llenos, true)),
-            Ok(n) => llenos += n,
+/// Fill `buffer` until it is full or the input reaches EOF.
+/// Returns (bytes_read, reached_eof).
+fn read_block<R: Read>(input: &mut R, buffer: &mut [u8]) -> io::Result<(usize, bool)> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match input.read(&mut buffer[filled..]) {
+            Ok(0) => return Ok((filled, true)),
+            Ok(count) => filled += count,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok((llenos, false))
+    Ok((filled, false))
 }
 
-/// Vuelca cualquier entrada a cualquier salida: no sabe de archivos ni de pantalla.
-/// `limite` se implementa con `take`: al agotarse, `read` devuelve 0 como en un EOF.
-fn volcar<R: Read, W: Write>(entrada: R, salida: &mut W, opciones: Opciones) -> io::Result<()> {
-    let mut entrada = entrada.take(opciones.limite.unwrap_or(u64::MAX));
-    let mut buffer = vec![0u8; opciones.columnas];
+/// Dump any input to any output: it knows nothing about files or the screen.
+/// `limit` uses `take`: once exhausted, `read` returns 0 just like EOF.
+fn dump<R: Read, W: Write>(input: R, output: &mut W, options: Options) -> io::Result<()> {
+    let mut input = input.take(options.limit.unwrap_or(u64::MAX));
+    let mut buffer = vec![0u8; options.columns];
     let mut total = 0usize;
 
     loop {
-        let (leidos, fin) = leer_bloque(&mut entrada, &mut buffer)?;
-        if leidos == 0 {
+        let (bytes_read, eof) = read_block(&mut input, &mut buffer)?;
+        if bytes_read == 0 {
             break;
         }
         writeln!(
-            salida,
+            output,
             "{}",
-            formatear_linea(total, &buffer[..leidos], opciones.columnas)
+            format_line(total, &buffer[..bytes_read], options.columns)
         )?;
-        total += leidos;
-        if fin {
+        total += bytes_read;
+        if eof {
             break;
         }
     }
 
     if total > 0 {
-        writeln!(salida, "{total:08x}")?;
+        writeln!(output, "{total:08x}")?;
     }
-    salida.flush()?;
+    output.flush()?;
     Ok(())
 }
 
-fn es_tuberia_rota(e: &io::Error) -> bool {
+fn is_broken_pipe(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::BrokenPipe
 }
 
-/// Prepara un destino (cabecera, apertura, volcado) usando `?` en todo.
-fn procesar_ruta<W: Write>(
+/// Prepare one destination (header, open, dump) using `?` throughout.
+fn process_path<W: Write>(
     path: &str,
-    salida: &mut W,
-    varias: bool,
-    opciones: Opciones,
+    output: &mut W,
+    multiple: bool,
+    options: Options,
 ) -> io::Result<()> {
-    if varias {
-        writeln!(salida, "==> {path} <==")?;
+    if multiple {
+        writeln!(output, "==> {path} <==")?;
     }
 
     if path == "-" {
-        volcar(io::stdin().lock(), salida, opciones)
+        dump(io::stdin().lock(), output, options)
     } else {
-        volcar(BufReader::new(File::open(path)?), salida, opciones)
+        dump(BufReader::new(File::open(path)?), output, options)
     }
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
 
-    if args.columnas == 0 {
-        eprintln!("-c debe ser al menos 1");
+    if args.columns == 0 {
+        eprintln!("-c must be at least 1");
         return ExitCode::FAILURE;
     }
 
-    let opciones = Opciones {
-        columnas: args.columnas,
-        limite: args.limite,
+    let options = Options {
+        columns: args.columns,
+        limit: args.limit,
     };
-    let varias = args.rutas.len() > 1;
-    let rutas = if args.rutas.is_empty() {
-        vec!["-".to_string()] // sin archivos, leemos stdin
+    let multiple = args.paths.len() > 1;
+    let paths = if args.paths.is_empty() {
+        vec!["-".to_string()] // no files: read stdin
     } else {
-        args.rutas
+        args.paths
     };
 
     let stdout = io::stdout();
-    let mut salida = stdout.lock();
-    let mut hubo_error = false;
+    let mut output = stdout.lock();
+    let mut had_error = false;
 
-    for path in &rutas {
-        match procesar_ruta(path, &mut salida, varias, opciones) {
+    for path in &paths {
+        match process_path(path, &mut output, multiple, options) {
             Ok(()) => {}
-            Err(e) if es_tuberia_rota(&e) => return ExitCode::SUCCESS,
+            Err(e) if is_broken_pipe(&e) => return ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("No puedo procesar '{path}': {e}");
-                hubo_error = true; // seguimos con los demás archivos
+                eprintln!("Cannot process '{path}': {e}");
+                had_error = true; // keep going with the remaining files
             }
         }
     }
 
-    if hubo_error {
+    if had_error {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -169,36 +169,36 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Opciones, formatear_linea, volcar};
+    use super::{Options, dump, format_line};
     use std::io::{self, Read, Write};
 
-    fn opciones() -> Opciones {
-        Opciones {
-            columnas: 16,
-            limite: None,
+    fn options() -> Options {
+        Options {
+            columns: 16,
+            limit: None,
         }
     }
 
-    /// Simula un Read que devuelve como máximo 1 byte por llamada.
-    struct LecturaLenta<'a> {
-        datos: &'a [u8],
+    /// Simulates a Read that returns at most 1 byte per call.
+    struct SlowReader<'a> {
+        data: &'a [u8],
     }
 
-    impl Read for LecturaLenta<'_> {
+    impl Read for SlowReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = buf.len().min(self.datos.len()).min(1);
-            buf[..n].copy_from_slice(&self.datos[..n]);
-            self.datos = &self.datos[n..];
-            Ok(n)
+            let count = buf.len().min(self.data.len()).min(1);
+            buf[..count].copy_from_slice(&self.data[..count]);
+            self.data = &self.data[count..];
+            Ok(count)
         }
     }
 
-    /// Simula un pipe cerrado: write! debe devolver Err, no hacer panic.
-    struct TuberiaRota;
+    /// Simulates a closed pipe: write! must return Err, not panic.
+    struct BrokenPipeWriter;
 
-    impl Write for TuberiaRota {
+    impl Write for BrokenPipeWriter {
         fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "tubería rota"))
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -207,154 +207,154 @@ mod tests {
     }
 
     #[test]
-    fn linea_hello_rust() {
+    fn formats_hello_rust_line() {
         assert_eq!(
-            formatear_linea(0, b"Hello Rust!\n", 16),
+            format_line(0, b"Hello Rust!\n", 16),
             "00000000  48 65 6c 6c 6f 20 52 75  73 74 21 0a              |Hello Rust!.|"
         );
     }
 
     #[test]
-    fn linea_completa_con_espacio_central() {
+    fn formats_full_line_with_center_gap() {
         assert_eq!(
-            formatear_linea(0, b"ABCDEFGHIJKLMNOP", 16),
+            format_line(0, b"ABCDEFGHIJKLMNOP", 16),
             "00000000  41 42 43 44 45 46 47 48  49 4a 4b 4c 4d 4e 4f 50  |ABCDEFGHIJKLMNOP|"
         );
     }
 
     #[test]
-    fn linea_corta_alinea_la_barra() {
+    fn short_line_keeps_bar_aligned() {
         assert_eq!(
-            formatear_linea(0x20, &[0x36, 0x37, 0x38, 0x39, 0x00, 0x01, 0x7f], 16),
+            format_line(0x20, &[0x36, 0x37, 0x38, 0x39, 0x00, 0x01, 0x7f], 16),
             "00000020  36 37 38 39 00 01 7f                              |6789...|"
         );
     }
 
     #[test]
-    fn offset_siempre_con_8_digitos() {
-        assert!(formatear_linea(0x10, b"QRSTUVWXYZ012345", 16).starts_with("00000010  "));
+    fn offset_always_has_eight_digits() {
+        assert!(format_line(0x10, b"QRSTUVWXYZ012345", 16).starts_with("00000010  "));
     }
 
     #[test]
-    fn bordes_ascii() {
-        let linea = formatear_linea(0, &[0x1f, 0x20, 0x7e, 0x7f, 0x80, 0xff], 16);
-        assert!(linea.starts_with("00000000  1f 20 7e 7f 80 ff"));
-        assert!(linea.ends_with("|. ~...|"));
+    fn ascii_boundaries() {
+        let line = format_line(0, &[0x1f, 0x20, 0x7e, 0x7f, 0x80, 0xff], 16);
+        assert!(line.starts_with("00000000  1f 20 7e 7f 80 ff"));
+        assert!(line.ends_with("|. ~...|"));
     }
 
     #[test]
-    fn espacio_central_en_8_y_9_bytes() {
-        let ocho = formatear_linea(0, b"ABCDEFGH", 16);
-        let nueve = formatear_linea(0, b"ABCDEFGHI", 16);
-        assert!(ocho.starts_with("00000000  41 42 43 44 45 46 47 48 "));
-        assert!(nueve.starts_with("00000000  41 42 43 44 45 46 47 48  49 "));
+    fn center_gap_at_eight_and_nine_bytes() {
+        let eight = format_line(0, b"ABCDEFGH", 16);
+        let nine = format_line(0, b"ABCDEFGHI", 16);
+        assert!(eight.starts_with("00000000  41 42 43 44 45 46 47 48 "));
+        assert!(nine.starts_with("00000000  41 42 43 44 45 46 47 48  49 "));
     }
 
     #[test]
-    fn chunk_vacio() {
-        let linea = formatear_linea(0, &[], 16);
-        assert!(linea.starts_with("00000000  "));
-        assert!(linea.ends_with("||"));
-        assert_eq!(linea.len(), 8 + 2 + 49 + 1 + 2);
+    fn empty_chunk() {
+        let line = format_line(0, &[], 16);
+        assert!(line.starts_with("00000000  "));
+        assert!(line.ends_with("||"));
+        assert_eq!(line.len(), 8 + 2 + 49 + 1 + 2);
     }
 
     #[test]
-    fn columnas_8_con_hueco_central() {
+    fn eight_columns_with_center_gap() {
         assert_eq!(
-            formatear_linea(0, b"ABCDEFGH", 8),
+            format_line(0, b"ABCDEFGH", 8),
             "00000000  41 42 43 44  45 46 47 48  |ABCDEFGH|"
         );
     }
 
     #[test]
-    fn columnas_impares_sin_hueco() {
-        assert_eq!(formatear_linea(0, b"abc", 3), "00000000  61 62 63  |abc|");
+    fn odd_columns_have_no_center_gap() {
+        assert_eq!(format_line(0, b"abc", 3), "00000000  61 62 63  |abc|");
     }
 
     #[test]
-    fn volcado_de_memoria_a_memoria() {
-        let mut salida = Vec::new();
-        volcar(&b"Hello Rust!\n"[..], &mut salida, opciones()).unwrap();
+    fn dumps_memory_to_memory() {
+        let mut output = Vec::new();
+        dump(&b"Hello Rust!\n"[..], &mut output, options()).unwrap();
         assert_eq!(
-            String::from_utf8(salida).unwrap(),
+            String::from_utf8(output).unwrap(),
             "00000000  48 65 6c 6c 6f 20 52 75  73 74 21 0a              |Hello Rust!.|\n0000000c\n"
         );
     }
 
     #[test]
-    fn volcar_con_8_columnas() {
-        let mut salida = Vec::new();
-        volcar(
+    fn dumps_with_eight_columns() {
+        let mut output = Vec::new();
+        dump(
             &b"ABCDEFGHI"[..],
-            &mut salida,
-            Opciones {
-                columnas: 8,
-                limite: None,
+            &mut output,
+            Options {
+                columns: 8,
+                limit: None,
             },
         )
         .unwrap();
-        let texto = String::from_utf8(salida).unwrap();
-        assert!(texto.starts_with("00000000  41 42 43 44  45 46 47 48  |ABCDEFGH|\n"));
-        assert!(texto.contains("00000008  49"));
-        assert!(texto.ends_with("|I|\n00000009\n"));
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.starts_with("00000000  41 42 43 44  45 46 47 48  |ABCDEFGH|\n"));
+        assert!(text.contains("00000008  49"));
+        assert!(text.ends_with("|I|\n00000009\n"));
     }
 
     #[test]
-    fn entrada_vacia_no_imprime_nada() {
-        let mut salida = Vec::new();
-        volcar(&[][..], &mut salida, opciones()).unwrap();
-        assert!(salida.is_empty());
+    fn empty_input_prints_nothing() {
+        let mut output = Vec::new();
+        dump(&[][..], &mut output, options()).unwrap();
+        assert!(output.is_empty());
     }
 
     #[test]
-    fn limite_corta_en_medio_de_linea() {
-        let mut salida = Vec::new();
-        volcar(
+    fn limit_splits_line() {
+        let mut output = Vec::new();
+        dump(
             &b"Hello Rust!\nABCDE"[..],
-            &mut salida,
-            Opciones {
-                columnas: 16,
-                limite: Some(12),
+            &mut output,
+            Options {
+                columns: 16,
+                limit: Some(12),
             },
         )
         .unwrap();
         assert_eq!(
-            String::from_utf8(salida).unwrap(),
+            String::from_utf8(output).unwrap(),
             "00000000  48 65 6c 6c 6f 20 52 75  73 74 21 0a              |Hello Rust!.|\n0000000c\n"
         );
     }
 
     #[test]
-    fn limite_cero_no_imprime_nada() {
-        let mut salida = Vec::new();
-        volcar(
+    fn zero_limit_prints_nothing() {
+        let mut output = Vec::new();
+        dump(
             &b"Hola"[..],
-            &mut salida,
-            Opciones {
-                columnas: 16,
-                limite: Some(0),
+            &mut output,
+            Options {
+                columns: 16,
+                limit: Some(0),
             },
         )
         .unwrap();
-        assert!(salida.is_empty());
+        assert!(output.is_empty());
     }
 
     #[test]
-    fn lectura_parcial_no_genera_lineas_cortas() {
-        let datos = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    fn partial_reads_do_not_create_short_lines() {
+        let data = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         let mut normal = Vec::new();
-        volcar(&datos[..], &mut normal, opciones()).unwrap();
+        dump(&data[..], &mut normal, options()).unwrap();
 
-        let mut lenta = Vec::new();
-        volcar(LecturaLenta { datos: &datos[..] }, &mut lenta, opciones()).unwrap();
+        let mut slow = Vec::new();
+        dump(SlowReader { data: &data[..] }, &mut slow, options()).unwrap();
 
-        assert_eq!(normal, lenta); // salida idéntica aunque lea de 1 en 1
-        assert_eq!(lenta.iter().filter(|&&b| b == b'\n').count(), 4); // 3 líneas + total
+        assert_eq!(normal, slow); // identical output even when reading 1 byte at a time
+        assert_eq!(slow.iter().filter(|&&byte| byte == b'\n').count(), 4); // 3 lines + total
     }
 
     #[test]
-    fn broken_pipe_es_error_no_panic() {
-        let error = volcar(&b"Hola"[..], &mut TuberiaRota, opciones()).unwrap_err();
+    fn broken_pipe_returns_error_instead_of_panic() {
+        let error = dump(&b"Hola"[..], &mut BrokenPipeWriter, options()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 }
