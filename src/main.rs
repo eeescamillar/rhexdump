@@ -5,6 +5,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
 
 const DEFAULT_COLUMNS: usize = 16;
+const MAX_COLUMNS: usize = 256;
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Dump a file in hexadecimal and ASCII")]
@@ -26,6 +27,11 @@ struct Args {
 struct Options {
     columns: usize,
     limit: Option<u64>,
+}
+
+/// Keep `-c` inside a sane range so the byte buffer cannot explode.
+fn valid_columns(columns: usize) -> bool {
+    (1..=MAX_COLUMNS).contains(&columns)
 }
 
 /// Format a block of bytes as one complete hexdump line.
@@ -129,8 +135,8 @@ fn process_path<W: Write>(
 fn main() -> ExitCode {
     let args = Args::parse();
 
-    if args.columns == 0 {
-        eprintln!("-c must be at least 1");
+    if !valid_columns(args.columns) {
+        eprintln!("-c must be between 1 and {MAX_COLUMNS}");
         return ExitCode::FAILURE;
     }
 
@@ -169,7 +175,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Options, dump, format_line};
+    use super::{DEFAULT_COLUMNS, MAX_COLUMNS, Options, dump, format_line, valid_columns};
     use std::io::{self, Read, Write};
 
     fn options() -> Options {
@@ -233,6 +239,16 @@ mod tests {
     #[test]
     fn offset_always_has_eight_digits() {
         assert!(format_line(0x10, b"QRSTUVWXYZ012345", 16).starts_with("00000010  "));
+    }
+
+    #[test]
+    fn rejects_invalid_column_counts() {
+        assert!(!valid_columns(0));
+        assert!(valid_columns(1));
+        assert!(valid_columns(DEFAULT_COLUMNS));
+        assert!(valid_columns(MAX_COLUMNS));
+        assert!(!valid_columns(MAX_COLUMNS + 1));
+        assert!(!valid_columns(usize::MAX));
     }
 
     #[test]
